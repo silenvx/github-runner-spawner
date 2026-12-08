@@ -23,3 +23,12 @@ host = "windows"
 runner_dir = 'C:\Users\<user>\actions-runner'
 labels = ["self-hosted", "windows", "X64"]
 repos = ["owner/private-windows-repo"]
+
+[pools.mac]
+kind = "host"
+# Runner package extracted on the machine this dispatcher runs on (do not run config.sh / config.cmd).
+# On Windows, write a path such as 'C:\actions-runner'. A host pool runs one job at a time.
+runner_dir = "/Users/<user>/actions-runner"
+# The host architecture label (X64 or ARM64) is added automatically
+labels = ["self-hosted", "macOS"]
+repos = ["owner/private-ios-repo"]
