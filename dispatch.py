@@ -10,13 +10,15 @@ Usage: ./dispatch.py [--config config.toml]
 from __future__ import annotations
 
 import argparse
-import fcntl
 import hashlib
 import json
+import ntpath
 import os
 import platform
+import posixpath
 import re
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
@@ -46,13 +48,17 @@ PAGE_SIZE = 100
 DOCKER_IMAGE = "gh-runner-jit"
 DOCKER_POOL_LABEL = "github-runner-spawner.pool"
 WINDOWS_WRAPPER = "spawner-run-jit.ps1"
+POSIX_WRAPPER = "spawner-run-jit.sh"
+# Windows locks are mandatory, so the lock sits past the end of the config where it does not block reading it
+WINDOWS_LOCK_OFFSET = 1 << 30
 
 REPO_RE = re.compile(r"^[a-z0-9_.-]+/[a-z0-9_.-]+$")
 POOL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
-# runner_dir is embedded in the remote PowerShell command line, in the scp target (which a remote shell may split)
-# and in a cmd.exe command line (which expands %VAR%)
-UNSAFE_REMOTE_CHARS = set("\"'`$;&|<>%^\n\r ")
-WINDOWS_ABS_PATH_RE = re.compile(r"^[A-Za-z]:\\")
+# runner_dir is embedded in the remote PowerShell command line, in the scp target (which a remote shell may split),
+# in a cmd.exe command line (which expands %VAR%) and in an awk -v assignment (which expands backslashes)
+UNSAFE_PATH_CHARS = set("\"'`$;&|<>%^\n\r ")
+WINDOWS_ABS_PATH_RE = re.compile(r"^[A-Za-z]:\\[^\\]")
+POSIX_ABS_PATH_RE = re.compile(r"^/[^/\\]")
 
 _log_lock = threading.Lock()
 
@@ -125,7 +131,23 @@ def _check_keys(table: dict, allowed: set[str], where: str) -> None:
         raise ConfigError(f"{where}: unknown keys {sorted(unknown)}")
 
 
-def parse_config(data: dict, arch_label: str) -> Config:
+def _require_runner_dir(table: dict, where: str, windows: bool) -> str:
+    runner_dir = table.get("runner_dir")
+    pattern, example, paths = (
+        (WINDOWS_ABS_PATH_RE, "C:\\actions-runner", ntpath)
+        if windows
+        else (POSIX_ABS_PATH_RE, "/opt/actions-runner", posixpath)
+    )
+    if not isinstance(runner_dir, str) or UNSAFE_PATH_CHARS & set(runner_dir) or (not windows and "\\" in runner_dir):
+        raise ConfigError(f"{where}.runner_dir must be a path without spaces or shell characters")
+    # The wrapper finds the runner's processes by this exact prefix, so it must match the paths they run from
+    normalized = paths.normpath(runner_dir)
+    if not pattern.match(normalized):
+        raise ConfigError(f"{where}.runner_dir must be an absolute path below the root, such as {example}")
+    return normalized
+
+
+def parse_config(data: dict, arch_label: str, host_windows: bool) -> Config:
     _check_keys(data, {"poll_interval", "idle_timeout", "pools"}, "config")
     poll_interval = _require_int(data, "poll_interval", 15, 5, "config")
     idle_timeout = _require_int(data, "idle_timeout", 600, 60, "config")
@@ -135,6 +157,7 @@ def parse_config(data: dict, arch_label: str) -> Config:
         raise ConfigError("config.pools must define at least one pool")
 
     pools = []
+    host_runner_dirs: dict[str, str] = {}
     for name, table in pools_table.items():
         where = f"pools.{name}"
         if not POOL_NAME_RE.match(name):
@@ -150,10 +173,11 @@ def parse_config(data: dict, arch_label: str) -> Config:
             if not REPO_RE.match(repo):
                 raise ConfigError(f"{where}.repos: '{repo}' is not owner/name")
 
+        if kind in ("docker", "host") and arch_label.lower() not in {label.lower() for label in labels}:
+            labels = [*labels, arch_label]
+
         if kind == "docker":
             _check_keys(table, common, where)
-            if arch_label.lower() not in {label.lower() for label in labels}:
-                labels = [*labels, arch_label]
             pools.append(
                 Pool(
                     name=name,
@@ -169,13 +193,8 @@ def parse_config(data: dict, arch_label: str) -> Config:
             if table.get("max_runners", 1) != 1:
                 raise ConfigError(f"{where}.max_runners must be 1 for a windows pool")
             host = table.get("host")
-            runner_dir = table.get("runner_dir")
             if not isinstance(host, str) or not host or host.startswith("-"):
                 raise ConfigError(f"{where}.host must be an ssh host name")
-            if not isinstance(runner_dir, str) or not WINDOWS_ABS_PATH_RE.match(runner_dir):
-                raise ConfigError(f"{where}.runner_dir must be an absolute path such as C:\\actions-runner")
-            if UNSAFE_REMOTE_CHARS & set(runner_dir):
-                raise ConfigError(f"{where}.runner_dir must not contain spaces or shell characters")
             pools.append(
                 Pool(
                     name=name,
@@ -184,11 +203,36 @@ def parse_config(data: dict, arch_label: str) -> Config:
                     repos=frozenset(repos),
                     max_runners=1,
                     host=host,
-                    runner_dir=runner_dir.rstrip("\\"),
+                    runner_dir=_require_runner_dir(table, where, windows=True),
+                )
+            )
+        elif kind == "host":
+            _check_keys(table, common | {"runner_dir"}, where)
+            # The runner directory hosts one runner at a time, and jobs share the user's home (Xcode, simulators)
+            if table.get("max_runners", 1) != 1:
+                raise ConfigError(f"{where}.max_runners must be 1 for a host pool")
+            runner_dir = _require_runner_dir(table, where, windows=host_windows)
+            # Stopping one pool's runner kills every process under its runner_dir, including another pool's job.
+            # Case is ignored because the default file systems of macOS and Windows ignore it; on Linux this also
+            # refuses two directories that differ only in case.
+            key = runner_dir.casefold()
+            separator = "\\" if host_windows else "/"
+            for other_key, other in host_runner_dirs.items():
+                if key == other_key or key.startswith(other_key + separator) or other_key.startswith(key + separator):
+                    raise ConfigError(f"{where}.runner_dir overlaps pools.{other}.runner_dir")
+            host_runner_dirs[key] = name
+            pools.append(
+                Pool(
+                    name=name,
+                    kind=kind,
+                    labels=tuple(labels),
+                    repos=frozenset(repos),
+                    max_runners=1,
+                    runner_dir=runner_dir,
                 )
             )
         else:
-            raise ConfigError(f"{where}.kind must be 'docker' or 'windows'")
+            raise ConfigError(f"{where}.kind must be 'docker', 'windows' or 'host'")
 
     return Config(pools=tuple(pools), poll_interval=poll_interval, idle_timeout=idle_timeout)
 
@@ -286,7 +330,7 @@ class GitHub:
 
     @staticmethod
     def _read_token() -> str:
-        result = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True)
+        result = subprocess.run(["gh", "auth", "token"], check=False, capture_output=True, text=True)
         token = result.stdout.strip()
         if result.returncode != 0 or not token:
             raise SystemExit("Error: gh is not authenticated. Run: gh auth login")
@@ -360,7 +404,7 @@ class DockerLauncher:
         ).stdout.split()
         if leftovers:
             log(f"[{self.pool.name}] Removing {len(leftovers)} leftover container(s)")
-            subprocess.run(["docker", "rm", "-f", *leftovers], capture_output=True)
+            subprocess.run(["docker", "rm", "-f", *leftovers], check=False, capture_output=True)
         self.refresh_image()
         if self.version is None:
             raise SystemExit(f"Error: could not build the runner image for pool {self.pool.name}")
@@ -391,6 +435,7 @@ class DockerLauncher:
                 str(SCRIPT_DIR / "pools" / "docker"),
             ],
             env={**os.environ, "DOCKER_BUILDKIT": "1"},
+            check=False,
         )
         if result.returncode != 0:
             log(f"[{self.pool.name}] WARNING: image build failed, keeping {self.version}")
@@ -420,7 +465,7 @@ class DockerLauncher:
         ]
 
     def stop(self, runner: Runner) -> None:
-        subprocess.run(["docker", "rm", "-f", runner.name], capture_output=True, timeout=STOP_TIMEOUT)
+        subprocess.run(["docker", "rm", "-f", runner.name], check=False, capture_output=True, timeout=STOP_TIMEOUT)
 
 
 class WindowsLauncher:
@@ -470,6 +515,7 @@ class WindowsLauncher:
                 str(SCRIPT_DIR / "pools" / "windows" / "run-jit.ps1"),
                 f"{self.pool.host}:{remote}",
             ],
+            check=False,
         )
         if result.returncode != 0:
             raise SystemExit(f"Error: could not copy the runner wrapper to {self.pool.host}")
@@ -486,21 +532,98 @@ class WindowsLauncher:
         self._run_stop()
 
     def _run_stop(self) -> None:
-        result = subprocess.run(
-            self._wrapper("-Stop"),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=STOP_TIMEOUT,
-        )
-        for line in (result.stdout + result.stderr).splitlines():
-            log(f"[{self.pool.name}] {line}")
-        if result.returncode != 0:
-            log(f"[{self.pool.name}] WARNING: stopping the remote runner failed (exit {result.returncode})")
+        run_stop_command(self.pool, self._wrapper("-Stop"))
+
+
+class HostLauncher:
+    def __init__(self, pool: Pool) -> None:
+        self.pool = pool
+        # parse_config only accepts the path form of the host OS
+        self.windows = bool(WINDOWS_ABS_PATH_RE.match(pool.runner_dir))
+        if self.windows:
+            self.source = SCRIPT_DIR / "pools" / "windows" / "run-jit.ps1"
+            self.wrapper_path = f"{pool.runner_dir}\\{WINDOWS_WRAPPER}"
+        else:
+            self.source = SCRIPT_DIR / "pools" / "host" / "run-jit.sh"
+            self.wrapper_path = f"{pool.runner_dir}/{POSIX_WRAPPER}"
+
+    def _wrapper(self, *args: str) -> list[str]:
+        if self.windows:
+            return [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                self.wrapper_path,
+                "-RunnerDir",
+                self.pool.runner_dir,
+                *args,
+            ]
+        return ["/bin/bash", self.wrapper_path, "--runner-dir", self.pool.runner_dir, *args]
+
+    def prepare(self) -> None:
+        run_script = "run.cmd" if self.windows else "run.sh"
+        if not Path(self.pool.runner_dir, run_script).is_file():
+            raise SystemExit(
+                f"Error: {self.pool.runner_dir} has no {run_script}. Extract the actions/runner package there"
+            )
+        # The wrapper's own path tells its processes apart from those of another pool on this machine
+        if self.windows:
+            shutil.copyfile(self.source, self.wrapper_path)
+        else:
+            # bash reads a running script as it goes, so a leftover wrapper must keep reading its old file
+            staged = f"{self.wrapper_path}.new"
+            shutil.copyfile(self.source, staged)
+            os.replace(staged, self.wrapper_path)
+        # Runners left by a previous dispatcher are no longer tracked; clear them before the first job
+        self._run_stop()
+
+    def tick(self, now: float) -> None:
+        pass
+
+    def command(self, name: str, repo: str) -> list[str]:
+        return self._wrapper()
+
+    def stop(self, runner: Runner) -> None:
+        self._run_stop()
+
+    def _run_stop(self) -> None:
+        run_stop_command(self.pool, self._wrapper("-Stop" if self.windows else "--stop"))
+
+
+Launcher = DockerLauncher | WindowsLauncher | HostLauncher
+
+
+def make_launcher(pool: Pool, gh: GitHub, owner: str) -> Launcher:
+    if pool.kind == "docker":
+        return DockerLauncher(pool, gh, owner)
+    if pool.kind == "windows":
+        return WindowsLauncher(pool)
+    return HostLauncher(pool)
+
+
+def run_stop_command(pool: Pool, command: list[str]) -> None:
+    result = subprocess.run(
+        command,
+        check=False,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=STOP_TIMEOUT,
+    )
+    for line in (result.stdout + result.stderr).splitlines():
+        log(f"[{pool.name}] {line}")
+    if result.returncode != 0:
+        log(f"[{pool.name}] WARNING: stopping the runner failed (exit {result.returncode})")
 
 
 def start_process(name: str, command: list[str], jit_config: str) -> subprocess.Popen:
-    # A new session keeps Ctrl+C in the terminal from reaching the runners, so draining can let jobs finish
+    # A new session (a new process group on Windows) keeps Ctrl+C in the terminal from reaching the runners,
+    # so draining can let jobs finish
     proc = subprocess.Popen(
         command,
         stdin=subprocess.PIPE,
@@ -512,6 +635,7 @@ def start_process(name: str, command: list[str], jit_config: str) -> subprocess.
         errors="replace",
         bufsize=1,
         start_new_session=True,
+        creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
     )
     assert proc.stdin is not None and proc.stdout is not None
     try:
@@ -535,12 +659,7 @@ class Dispatcher:
     def __init__(self, config: Config, gh: GitHub, owner: str) -> None:
         self.config = config
         self.gh = gh
-        self.launchers: dict[str, DockerLauncher | WindowsLauncher] = {}
-        for pool in config.pools:
-            if pool.kind == "docker":
-                self.launchers[pool.name] = DockerLauncher(pool, gh, owner)
-            else:
-                self.launchers[pool.name] = WindowsLauncher(pool)
+        self.launchers: dict[str, Launcher] = {pool.name: make_launcher(pool, gh, owner) for pool in config.pools}
         self.runners: list[Runner] = []
         self.blocked_until: dict[str, float] = {}
         self.refused_repos: set[str] = set()
@@ -805,23 +924,42 @@ def load_config(path: Path) -> Config:
     except tomllib.TOMLDecodeError as e:
         raise SystemExit(f"Error: {path}: {e}") from None
     try:
-        return parse_config(data, host_arch_label())
+        return parse_config(data, host_arch_label(), os.name == "nt")
     except ConfigError as e:
         raise SystemExit(f"Error: {path}: {e}") from None
+
+
+def lock_config(path: Path) -> IO[bytes]:
+    lock = path.open("rb")
+    if os.name == "nt":
+        import msvcrt
+
+        lock.seek(WINDOWS_LOCK_OFFSET)
+        try:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        except PermissionError:
+            raise SystemExit(f"Error: another dispatcher is already using {path}") from None
+    else:
+        import fcntl
+
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit(f"Error: another dispatcher is already using {path}") from None
+    return lock
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", type=Path, default=SCRIPT_DIR / "config.toml")
     args = parser.parse_args()
+    # A character the console or log file cannot encode would end the thread that relays a runner's output,
+    # and the full pipe would then block the runner
+    sys.stdout.reconfigure(errors="backslashreplace")
 
     config = load_config(args.config)
     # Two dispatchers on one config would each start runners for the same jobs
-    lock = args.config.open("rb")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        raise SystemExit(f"Error: another dispatcher is already using {args.config}") from None
+    _lock = lock_config(args.config)
 
     owner = hashlib.sha256(str(args.config.resolve()).encode()).hexdigest()[:12]
     dispatcher = Dispatcher(config, GitHub(), owner)
