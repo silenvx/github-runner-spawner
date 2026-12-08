@@ -76,6 +76,11 @@ class ParseConfigTest(unittest.TestCase):
         with self.assertRaises(dispatch.ConfigError):
             config(mac=windows_host)
 
+    def test_two_host_pools_cannot_share_a_runner_dir(self):
+        xcode = {**CONFIG["pools"]["mac"], "runner_dir": "/Users/user/actions-runner", "labels": ["xcode"]}
+        with self.assertRaises(dispatch.ConfigError):
+            dispatch.parse_config({"pools": {**CONFIG["pools"], "xcode": xcode}}, "ARM64", False)
+
     def test_rejects_unsafe_or_unsupported_settings(self):
         cases = {
             "windows pool with two runners": {"windows": {"max_runners": 2}},
@@ -222,10 +227,14 @@ class HostWrapperTest(unittest.TestCase):
             self.assertLess(time.monotonic(), deadline)
             time.sleep(0.1)
         child_pid = int(child_pid_file.read_text())
+        log_reader = subprocess.Popen(["tail", "-f", str(child_pid_file)], stdout=subprocess.DEVNULL)
+        self.addCleanup(log_reader.wait)
+        self.addCleanup(log_reader.kill)
 
         result = self.wrapper("--stop")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(leftover.wait(timeout=10), -9)
+        self.assertIsNone(log_reader.poll())
         while True:
             try:
                 os.kill(child_pid, 0)

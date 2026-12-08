@@ -36,8 +36,9 @@ log() {
 }
 
 # The pool runs one runner at a time, so anything still alive here belongs to an abandoned run.
-# A process belongs to the run when its command line mentions the runner directory (this wrapper, run.sh,
-# the runner binaries, job scripts under _work), or when its parent does: job steps can start processes elsewhere.
+# A process belongs to the run when it runs a program or shell script from the runner directory (this wrapper,
+# run.sh, the runner binaries, job scripts under _work), or when its parent does: job steps can start processes
+# elsewhere. Other commands that only name a file there (tail -f _diag/Runner.log) are left alone.
 runner_pids() {
     ps -ww -A -o pid= -o ppid= -o command= | awk -v prefix="$runner_dir/" -v self=$$ -v parent=$PPID '
         {
@@ -45,7 +46,15 @@ runner_pids() {
             ppid[NR] = $2
             command = $0
             sub(/^[ \t]*[0-9]+[ \t]+[0-9]+[ \t]+/, "", command)
-            hit[NR] = index(command, prefix) > 0
+            n = split(command, argv, /[ \t]+/)
+            hit[NR] = index(argv[1], prefix) == 1
+            if (!hit[NR] && argv[1] ~ /(^|\/)(ba|z|da)?sh$/) {
+                for (j = 2; j <= n; j++) {
+                    if (argv[j] ~ /^-/) continue
+                    hit[NR] = index(argv[j], prefix) == 1
+                    break
+                }
+            }
         }
         END {
             # This wrapper, its own children (ps, awk) and the dispatcher that started it

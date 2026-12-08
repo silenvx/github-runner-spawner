@@ -153,6 +153,7 @@ def parse_config(data: dict, arch_label: str, host_windows: bool) -> Config:
         raise ConfigError("config.pools must define at least one pool")
 
     pools = []
+    host_runner_dirs: dict[str, str] = {}
     for name, table in pools_table.items():
         where = f"pools.{name}"
         if not POOL_NAME_RE.match(name):
@@ -206,6 +207,12 @@ def parse_config(data: dict, arch_label: str, host_windows: bool) -> Config:
             # The runner directory hosts one runner at a time, and jobs share the user's home (Xcode, simulators)
             if table.get("max_runners", 1) != 1:
                 raise ConfigError(f"{where}.max_runners must be 1 for a host pool")
+            runner_dir = _require_runner_dir(table, where, windows=host_windows)
+            # Stopping one pool's runner kills every process under its runner_dir, including another pool's job
+            key = runner_dir.lower() if host_windows else runner_dir
+            if key in host_runner_dirs:
+                raise ConfigError(f"{where}.runner_dir is already used by pools.{host_runner_dirs[key]}")
+            host_runner_dirs[key] = name
             pools.append(
                 Pool(
                     name=name,
@@ -213,7 +220,7 @@ def parse_config(data: dict, arch_label: str, host_windows: bool) -> Config:
                     labels=tuple(labels),
                     repos=frozenset(repos),
                     max_runners=1,
-                    runner_dir=_require_runner_dir(table, where, windows=host_windows),
+                    runner_dir=runner_dir,
                 )
             )
         else:
@@ -916,7 +923,7 @@ def lock_config(path: Path) -> IO[bytes]:
         lock.seek(WINDOWS_LOCK_OFFSET)
         try:
             msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-        except OSError:
+        except PermissionError:
             raise SystemExit(f"Error: another dispatcher is already using {path}") from None
     else:
         import fcntl
