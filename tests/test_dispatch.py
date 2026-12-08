@@ -1,4 +1,5 @@
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -256,17 +257,28 @@ class HostWrapperTest(unittest.TestCase):
         self.addCleanup(outside.cleanup)
         reader_script = Path(outside.name, "read-log.sh")
         reader_script.write_text('tail -f "$1"\n')
+
+        def kill_group(pid):
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+        # bash -s waits for commands on the open stdin pipe
         log_readers = [
-            subprocess.Popen(command, stdout=subprocess.DEVNULL)
+            subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, start_new_session=True)
             for command in (
                 ["tail", "-f", str(child_pid_file)],
                 ["/bin/bash", "-c", f"tail -f {child_pid_file}; true"],
                 ["/bin/bash", str(reader_script), str(child_pid_file)],
+                ["/bin/bash", "-s", str(child_pid_file)],
             )
         ]
         for log_reader in log_readers:
+            self.addCleanup(log_reader.stdin.close)
             self.addCleanup(log_reader.wait)
-            self.addCleanup(log_reader.kill)
+            # The bash readers start tail as a child, which would outlive a kill of bash alone
+            self.addCleanup(kill_group, log_reader.pid)
 
         result = self.wrapper("--stop")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

@@ -50,11 +50,11 @@ runner_pids() {
             hit[NR] = index(argv[1], prefix) == 1
             if (!hit[NR] && argv[1] ~ /(^|\/)(ba|z|da)?sh$/) {
                 # Find the script operand: skip options and the argument of -o/-O (bash -eo pipefail script),
-                # and give up on -c, whose operand is a command line rather than a script
+                # and give up on -c and -s, whose operands are a command line or arguments rather than a script
                 for (j = 2; j <= n; j++) {
                     if (argv[j] == "--") { j++; break }
                     if (argv[j] !~ /^[-+]/) break
-                    if (argv[j] ~ /^-[^-]*c/) { j = n + 1; break }
+                    if (argv[j] ~ /^-[^-]*[cs]/) { j = n + 1; break }
                     if (argv[j] ~ /^[-+][^-]*[oO]$/) j++
                 }
                 if (j <= n) hit[NR] = index(argv[j], prefix) == 1
