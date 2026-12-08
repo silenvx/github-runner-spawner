@@ -3,7 +3,7 @@
 #
 # usage: launchd/install.sh [config.toml]
 #
-# Run it from a shell where `gh auth token` works: PATH and GH_CONFIG_DIR for the agent are taken from this shell.
+# Run it from a shell where `gh auth token` works: the agent's PATH and GH_CONFIG_DIR are built from this shell.
 set -euo pipefail
 
 LABEL="local.github-runner-spawner"
@@ -25,7 +25,6 @@ config="$(cd "$(dirname "$config_arg")" && pwd)/$(basename "$config_arg")"
 if launchctl print "$domain/$LABEL" >/dev/null 2>&1; then
     die "$LABEL is already loaded. Run launchd/uninstall.sh first"
 fi
-gh auth token >/dev/null 2>&1 || die "gh is not authenticated in this shell. Run: gh auth login"
 
 if uv=$(command -v uv); then
     program=("$uv" run --script "$repo_dir/dispatch.py" --config "$config")
@@ -52,6 +51,15 @@ for dir in /opt/homebrew/bin "/etc/profiles/per-user/$USER/bin" /run/current-sys
     add_path "$dir"
 done
 
+# The agent does not get GH_TOKEN or GITHUB_TOKEN, so check gh with exactly the environment it will have
+gh_config_dir=${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:+$XDG_CONFIG_HOME/gh}}
+agent_env=(HOME="$HOME" USER="$USER" PATH="$path")
+if [ -n "$gh_config_dir" ]; then
+    agent_env+=(GH_CONFIG_DIR="$gh_config_dir")
+fi
+env -i "${agent_env[@]}" gh auth token >/dev/null 2>&1 ||
+    die "gh auth token fails in the agent's environment (${agent_env[*]}). Run: gh auth login"
+
 mkdir -p "$log_dir" "$(dirname "$plist")"
 tmp=$(mktemp "$plist.XXXXXX")
 trap 'rm -f "$tmp"' EXIT
@@ -64,8 +72,8 @@ done
 plutil -insert WorkingDirectory -string "$repo_dir" "$tmp"
 plutil -insert EnvironmentVariables -dictionary "$tmp"
 plutil -insert EnvironmentVariables.PATH -string "$path" "$tmp"
-if [ -n "${GH_CONFIG_DIR:-}" ]; then
-    plutil -insert EnvironmentVariables.GH_CONFIG_DIR -string "$GH_CONFIG_DIR" "$tmp"
+if [ -n "$gh_config_dir" ]; then
+    plutil -insert EnvironmentVariables.GH_CONFIG_DIR -string "$gh_config_dir" "$tmp"
 fi
 plutil -insert RunAtLoad -bool true "$tmp"
 plutil -insert KeepAlive -bool true "$tmp"
@@ -78,7 +86,11 @@ plutil -lint "$tmp" >/dev/null
 mv "$tmp" "$plist"
 trap - EXIT
 
-launchctl bootstrap "$domain" "$plist"
+# A plist left in LaunchAgents would still be loaded at the next login
+if ! launchctl bootstrap "$domain" "$plist"; then
+    rm -f "$plist"
+    die "launchctl bootstrap failed"
+fi
 echo "Loaded $LABEL"
 echo "  config: $config"
 echo "  log:    $log_dir/dispatch.log"

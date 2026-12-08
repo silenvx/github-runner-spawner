@@ -55,7 +55,7 @@ POOL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 # runner_dir is embedded in the remote PowerShell command line, in the scp target (which a remote shell may split),
 # in a cmd.exe command line (which expands %VAR%) and in an awk -v assignment (which expands backslashes)
 UNSAFE_PATH_CHARS = set("\"'`$;&|<>%^\n\r ")
-WINDOWS_ABS_PATH_RE = re.compile(r"^[A-Za-z]:\\")
+WINDOWS_ABS_PATH_RE = re.compile(r"^[A-Za-z]:\\[^\\]")
 POSIX_ABS_PATH_RE = re.compile(r"^/[^/\\]")
 
 _log_lock = threading.Lock()
@@ -562,7 +562,13 @@ class HostLauncher:
                 f"Error: {self.pool.runner_dir} has no {run_script}. Extract the actions/runner package there"
             )
         # The wrapper's own path tells its processes apart from those of another pool on this machine
-        shutil.copyfile(self.source, self.wrapper_path)
+        if self.windows:
+            shutil.copyfile(self.source, self.wrapper_path)
+        else:
+            # bash reads a running script as it goes, so a leftover wrapper must keep reading its old file
+            staged = f"{self.wrapper_path}.new"
+            shutil.copyfile(self.source, staged)
+            os.replace(staged, self.wrapper_path)
         # Runners left by a previous dispatcher are no longer tracked; clear them before the first job
         self._run_stop()
 

@@ -137,8 +137,9 @@ Windows 機自身がディスパッチャを動かし、自分のジョブを受
    $action = New-ScheduledTaskAction -Execute (Get-Command uv).Source `
        -Argument "run --script `"$repo\dispatch.py`"" -WorkingDirectory $repo
    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-   # 既定の実行時間の上限 (72 時間) を外す
-   $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero)
+   # 既定の実行時間の上限 (72 時間) と、バッテリー駆動のときに起動しない・止める既定を外す
+   $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) `
+       -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
    Register-ScheduledTask -TaskName github-runner-spawner -Action $action -Trigger $trigger -Settings $settings
    ```
 

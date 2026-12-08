@@ -75,6 +75,9 @@ class ParseConfigTest(unittest.TestCase):
             config(host_windows=True)
         with self.assertRaises(dispatch.ConfigError):
             config(mac=windows_host)
+        # Stripped to "C:", a drive root would no longer read as a Windows path
+        with self.assertRaises(dispatch.ConfigError):
+            config(host_windows=True, mac={"runner_dir": "C:\\"})
 
     def test_two_host_pools_cannot_share_a_runner_dir(self):
         xcode = {**CONFIG["pools"]["mac"], "runner_dir": "/Users/user/actions-runner", "labels": ["xcode"]}

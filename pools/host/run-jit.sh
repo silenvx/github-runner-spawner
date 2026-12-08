@@ -77,8 +77,12 @@ runner_pids() {
 }
 
 stop_runner_processes() {
-    local pid name
-    for pid in $(runner_pids); do
+    local pids pid name
+    if ! pids=$(runner_pids); then
+        log "ERROR: could not list the runner processes"
+        return 1
+    fi
+    for pid in $pids; do
         name=$(ps -o comm= -p "$pid" 2>/dev/null || true)
         log "Stopping ${name:-process} ($pid)"
         kill -KILL "$pid" 2>/dev/null || true
@@ -124,6 +128,9 @@ log "Starting runner"
 exit_code=0
 "$runner_dir/run.sh" </dev/null || exit_code=$?
 unset ACTIONS_RUNNER_INPUT_JITCONFIG
-stop_runner_processes
-clear_work || exit_code=1
+if stop_runner_processes; then
+    clear_work || exit_code=1
+else
+    exit_code=1
+fi
 exit "$exit_code"
