@@ -138,12 +138,13 @@ def _require_runner_dir(table: dict, where: str, windows: bool) -> str:
         if windows
         else (POSIX_ABS_PATH_RE, "/opt/actions-runner", posixpath)
     )
-    if not isinstance(runner_dir, str) or not pattern.match(runner_dir):
-        raise ConfigError(f"{where}.runner_dir must be an absolute path such as {example}")
-    if UNSAFE_PATH_CHARS & set(runner_dir) or (not windows and "\\" in runner_dir):
-        raise ConfigError(f"{where}.runner_dir must not contain spaces or shell characters")
+    if not isinstance(runner_dir, str) or UNSAFE_PATH_CHARS & set(runner_dir) or (not windows and "\\" in runner_dir):
+        raise ConfigError(f"{where}.runner_dir must be a path without spaces or shell characters")
     # The wrapper finds the runner's processes by this exact prefix, so it must match the paths they run from
-    return paths.normpath(runner_dir)
+    normalized = paths.normpath(runner_dir)
+    if not pattern.match(normalized):
+        raise ConfigError(f"{where}.runner_dir must be an absolute path below the root, such as {example}")
+    return normalized
 
 
 def parse_config(data: dict, arch_label: str, host_windows: bool) -> Config:
@@ -212,7 +213,8 @@ def parse_config(data: dict, arch_label: str, host_windows: bool) -> Config:
                 raise ConfigError(f"{where}.max_runners must be 1 for a host pool")
             runner_dir = _require_runner_dir(table, where, windows=host_windows)
             # Stopping one pool's runner kills every process under its runner_dir, including another pool's job.
-            # Case is ignored because the default file systems of macOS and Windows ignore it.
+            # Case is ignored because the default file systems of macOS and Windows ignore it; on Linux this also
+            # refuses two directories that differ only in case.
             key = runner_dir.casefold()
             separator = "\\" if host_windows else "/"
             for other_key, other in host_runner_dirs.items():

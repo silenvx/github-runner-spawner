@@ -76,8 +76,11 @@ class ParseConfigTest(unittest.TestCase):
         with self.assertRaises(dispatch.ConfigError):
             config(mac=windows_host)
         # Stripped to "C:", a drive root would no longer read as a Windows path
+        for root in ("C:\\", "C:\\actions-runner\\.."):
+            with self.subTest(root), self.assertRaises(dispatch.ConfigError):
+                config(host_windows=True, mac={"runner_dir": root})
         with self.assertRaises(dispatch.ConfigError):
-            config(host_windows=True, mac={"runner_dir": "C:\\"})
+            config(mac={"runner_dir": "/opt/.."})
 
     def test_two_host_pools_cannot_share_or_nest_a_runner_dir(self):
         def with_second_host_pool(runner_dir, first="/Users/user/actions-runner/", host_windows=False):
@@ -95,8 +98,9 @@ class ParseConfigTest(unittest.TestCase):
         for label, runner_dir in overlapping.items():
             with self.subTest(label), self.assertRaises(dispatch.ConfigError):
                 with_second_host_pool(runner_dir)
-        with self.assertRaises(dispatch.ConfigError):
-            with_second_host_pool("c:\\actions-runner", first="C:\\actions-runner", host_windows=True)
+        for runner_dir in ("c:\\actions-runner", "C:\\Actions-Runner\\.\\xcode"):
+            with self.subTest(runner_dir), self.assertRaises(dispatch.ConfigError):
+                with_second_host_pool(runner_dir, first="C:\\actions-runner", host_windows=True)
         self.assertEqual(len(with_second_host_pool("/Users/user/actions-runner2").pools), 2)
 
     def test_rejects_unsafe_or_unsupported_settings(self):
@@ -248,14 +252,26 @@ class HostWrapperTest(unittest.TestCase):
             self.assertLess(time.monotonic(), deadline)
             time.sleep(0.1)
         child_pid = int(child_pid_file.read_text())
-        log_reader = subprocess.Popen(["tail", "-f", str(child_pid_file)], stdout=subprocess.DEVNULL)
-        self.addCleanup(log_reader.wait)
-        self.addCleanup(log_reader.kill)
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        reader_script = Path(outside.name, "read-log.sh")
+        reader_script.write_text('tail -f "$1"\n')
+        log_readers = [
+            subprocess.Popen(command, stdout=subprocess.DEVNULL)
+            for command in (
+                ["tail", "-f", str(child_pid_file)],
+                ["/bin/bash", "-c", f"tail -f {child_pid_file}; true"],
+                ["/bin/bash", str(reader_script), str(child_pid_file)],
+            )
+        ]
+        for log_reader in log_readers:
+            self.addCleanup(log_reader.wait)
+            self.addCleanup(log_reader.kill)
 
         result = self.wrapper("--stop")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(leftover.wait(timeout=10), -9)
-        self.assertIsNone(log_reader.poll())
+        self.assertEqual([reader.poll() for reader in log_readers], [None] * len(log_readers))
         while True:
             try:
                 os.kill(child_pid, 0)

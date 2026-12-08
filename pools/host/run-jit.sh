@@ -37,8 +37,8 @@ log() {
 
 # The pool runs one runner at a time, so anything still alive here belongs to an abandoned run.
 # A process belongs to the run when it runs a program from the runner directory (the runner binaries), when it is
-# a shell with an argument there (this wrapper, run.sh, job scripts under _work), or when its parent does: job steps
-# can start processes elsewhere. Other commands that only name a file there (tail -f _diag/Runner.log) are left alone.
+# a shell running a script there (this wrapper, run.sh, job scripts under _work), or when its parent does: job steps
+# can start processes elsewhere. Commands that only name a file there (tail -f _diag/Runner.log) are left alone.
 runner_pids() {
     ps -ww -A -o pid= -o ppid= -o command= | awk -v prefix="$runner_dir/" -v self=$$ -v parent=$PPID '
         {
@@ -48,9 +48,17 @@ runner_pids() {
             sub(/^[ \t]*[0-9]+[ \t]+[0-9]+[ \t]+/, "", command)
             n = split(command, argv, /[ \t]+/)
             hit[NR] = index(argv[1], prefix) == 1
-            if (argv[1] ~ /(^|\/)(ba|z|da)?sh$/)
-                for (j = 2; j <= n && !hit[NR]; j++)
-                    hit[NR] = index(argv[j], prefix) == 1
+            if (!hit[NR] && argv[1] ~ /(^|\/)(ba|z|da)?sh$/) {
+                # Find the script operand: skip options and the argument of -o/-O (bash -eo pipefail script),
+                # and give up on -c, whose operand is a command line rather than a script
+                for (j = 2; j <= n; j++) {
+                    if (argv[j] == "--") { j++; break }
+                    if (argv[j] !~ /^[-+]/) break
+                    if (argv[j] ~ /^-[^-]*c/) { j = n + 1; break }
+                    if (argv[j] ~ /^[-+][^-]*[oO]$/) j++
+                }
+                if (j <= n) hit[NR] = index(argv[j], prefix) == 1
+            }
         }
         END {
             # This wrapper, its own children (ps, awk) and the dispatcher that started it

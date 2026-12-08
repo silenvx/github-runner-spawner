@@ -51,7 +51,7 @@ for dir in /opt/homebrew/bin "/etc/profiles/per-user/$USER/bin" /run/current-sys
     add_path "$dir"
 done
 
-# The agent does not get GH_TOKEN or GITHUB_TOKEN, so check gh with exactly the environment it will have
+# The agent does not get GH_TOKEN or GITHUB_TOKEN, so check gh with only the variables this script gives the agent
 gh_config_dir=${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:+$XDG_CONFIG_HOME/gh}}
 agent_env=(HOME="$HOME" USER="$USER" PATH="$path")
 if [ -n "$gh_config_dir" ]; then
