@@ -79,10 +79,25 @@ class ParseConfigTest(unittest.TestCase):
         with self.assertRaises(dispatch.ConfigError):
             config(host_windows=True, mac={"runner_dir": "C:\\"})
 
-    def test_two_host_pools_cannot_share_a_runner_dir(self):
-        xcode = {**CONFIG["pools"]["mac"], "runner_dir": "/Users/user/actions-runner", "labels": ["xcode"]}
+    def test_two_host_pools_cannot_share_or_nest_a_runner_dir(self):
+        def with_second_host_pool(runner_dir, first="/Users/user/actions-runner/", host_windows=False):
+            first_pool = {**CONFIG["pools"]["mac"], "runner_dir": first}
+            second = {**CONFIG["pools"]["mac"], "runner_dir": runner_dir, "labels": ["xcode"]}
+            return dispatch.parse_config({"pools": {"mac": first_pool, "xcode": second}}, "ARM64", host_windows)
+
+        overlapping = {
+            "same": "/Users/user/actions-runner",
+            "dot segment": "/Users/user/./actions-runner",
+            "case only": "/Users/user/Actions-Runner",
+            "inside": "/Users/user/actions-runner/xcode",
+            "outside": "/Users/user",
+        }
+        for label, runner_dir in overlapping.items():
+            with self.subTest(label), self.assertRaises(dispatch.ConfigError):
+                with_second_host_pool(runner_dir)
         with self.assertRaises(dispatch.ConfigError):
-            dispatch.parse_config({"pools": {**CONFIG["pools"], "xcode": xcode}}, "ARM64", False)
+            with_second_host_pool("c:\\actions-runner", first="C:\\actions-runner", host_windows=True)
+        self.assertEqual(len(with_second_host_pool("/Users/user/actions-runner2").pools), 2)
 
     def test_rejects_unsafe_or_unsupported_settings(self):
         cases = {
@@ -222,7 +237,10 @@ class HostWrapperTest(unittest.TestCase):
         listener = self.runner_dir / "bin" / "Runner.Listener"
         listener.parent.mkdir()
         listener.write_text('sleep 60 &\necho $! > "$(dirname "$0")/child.pid"\nwait\n')
-        leftover = subprocess.Popen(["/bin/bash", str(listener)], start_new_session=True)
+        # Started the way the runner starts a run: step, whose option arguments come before the script
+        leftover = subprocess.Popen(
+            ["/bin/bash", "--noprofile", "--norc", "-eo", "pipefail", str(listener)], start_new_session=True
+        )
         self.addCleanup(leftover.kill)
         child_pid_file = self.runner_dir / "bin" / "child.pid"
         deadline = time.monotonic() + 10

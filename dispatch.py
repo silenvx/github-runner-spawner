@@ -12,8 +12,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import ntpath
 import os
 import platform
+import posixpath
 import re
 import secrets
 import shutil
@@ -131,16 +133,17 @@ def _check_keys(table: dict, allowed: set[str], where: str) -> None:
 
 def _require_runner_dir(table: dict, where: str, windows: bool) -> str:
     runner_dir = table.get("runner_dir")
-    pattern, example, separator = (
-        (WINDOWS_ABS_PATH_RE, "C:\\actions-runner", "\\")
+    pattern, example, paths = (
+        (WINDOWS_ABS_PATH_RE, "C:\\actions-runner", ntpath)
         if windows
-        else (POSIX_ABS_PATH_RE, "/opt/actions-runner", "/")
+        else (POSIX_ABS_PATH_RE, "/opt/actions-runner", posixpath)
     )
     if not isinstance(runner_dir, str) or not pattern.match(runner_dir):
         raise ConfigError(f"{where}.runner_dir must be an absolute path such as {example}")
     if UNSAFE_PATH_CHARS & set(runner_dir) or (not windows and "\\" in runner_dir):
         raise ConfigError(f"{where}.runner_dir must not contain spaces or shell characters")
-    return runner_dir.rstrip(separator)
+    # The wrapper finds the runner's processes by this exact prefix, so it must match the paths they run from
+    return paths.normpath(runner_dir)
 
 
 def parse_config(data: dict, arch_label: str, host_windows: bool) -> Config:
@@ -208,10 +211,13 @@ def parse_config(data: dict, arch_label: str, host_windows: bool) -> Config:
             if table.get("max_runners", 1) != 1:
                 raise ConfigError(f"{where}.max_runners must be 1 for a host pool")
             runner_dir = _require_runner_dir(table, where, windows=host_windows)
-            # Stopping one pool's runner kills every process under its runner_dir, including another pool's job
-            key = runner_dir.lower() if host_windows else runner_dir
-            if key in host_runner_dirs:
-                raise ConfigError(f"{where}.runner_dir is already used by pools.{host_runner_dirs[key]}")
+            # Stopping one pool's runner kills every process under its runner_dir, including another pool's job.
+            # Case is ignored because the default file systems of macOS and Windows ignore it.
+            key = runner_dir.casefold()
+            separator = "\\" if host_windows else "/"
+            for other_key, other in host_runner_dirs.items():
+                if key == other_key or key.startswith(other_key + separator) or other_key.startswith(key + separator):
+                    raise ConfigError(f"{where}.runner_dir overlaps pools.{other}.runner_dir")
             host_runner_dirs[key] = name
             pools.append(
                 Pool(
