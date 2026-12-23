@@ -192,12 +192,35 @@ class HostLauncherTest(unittest.TestCase):
         )
 
 
+class ReapExitedTest(unittest.TestCase):
+    def run_to_exit(self, output):
+        class FakeGitHub:
+            def request(self, method, path, body=None):
+                if method == "POST":
+                    return {"runner": {"id": 1}, "encoded_jit_config": "jit"}
+                raise dispatch.ApiError(404, method, path, "Not Found")
+
+        dispatcher = dispatch.Dispatcher(config(), FakeGitHub(), "owner")
+        linux = dispatcher.config.pools[0]
+        dispatcher.launchers["linux"].command = lambda name, repo: [sys.executable, "-c", f"print({output!r})"]
+        dispatcher.spawn(linux, "owner/app")
+        dispatcher.runners[0].proc.wait(timeout=10)
+        dispatcher.reap_exited()
+        self.assertEqual(dispatcher.runners, [])
+        return dispatcher.blocked_until
+
+    def test_only_a_runner_that_never_took_a_job_pauses_the_pool(self):
+        # The job started and ended between two scans, so GitHub's job list never showed it as assigned
+        self.assertEqual(self.run_to_exit("2026-01-01 00:00:00Z: Running job: lint"), {})
+        self.assertIn("linux", self.run_to_exit("docker: Error response from daemon: input/output error"))
+
+
 class StartProcessTest(unittest.TestCase):
     def test_jit_config_reaches_the_runner_on_stdin_and_never_in_its_arguments(self):
         with tempfile.TemporaryDirectory() as tmp:
             received = Path(tmp, "stdin")
             copy_stdin = "import sys; open(sys.argv[1], 'w').write(sys.stdin.read())"
-            proc = dispatch.start_process("r", [sys.executable, "-c", copy_stdin, str(received)], "jit-secret")
+            proc = dispatch.start_process([sys.executable, "-c", copy_stdin, str(received)], "jit-secret")
             self.assertEqual(proc.wait(timeout=10), 0)
             self.assertEqual(received.read_text(), "jit-secret\n")
         self.assertNotIn("jit-secret", " ".join(proc.args))

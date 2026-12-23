@@ -38,6 +38,7 @@ API_URL = "https://api.github.com"
 RUNNER_GROUP_ID = 1
 LAUNCH_FAILURE_WINDOW = 30
 LAUNCH_FAILURE_BACKOFF = 60
+OUTPUT_DRAIN_TIMEOUT = 5
 VERSION_CHECK_INTERVAL = 3600
 RATE_LIMIT_WARN_THRESHOLD = 500
 STOP_TIMEOUT = 120
@@ -52,6 +53,8 @@ POSIX_WRAPPER = "spawner-run-jit.sh"
 # Windows locks are mandatory, so the lock sits past the end of the config where it does not block reading it
 WINDOWS_LOCK_OFFSET = 1 << 30
 
+# Printed by the runner's listener, not by the job
+JOB_STARTED_RE = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\dZ: Running job: ")
 REPO_RE = re.compile(r"^[a-z0-9_.-]+/[a-z0-9_.-]+$")
 POOL_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 # runner_dir is embedded in the remote PowerShell command line, in the scp target (which a remote shell may split),
@@ -266,6 +269,9 @@ class Runner:
     assigned: bool = False
     # The local process is gone but GitHub still reports the runner online (e.g. ssh dropped)
     detached: bool = False
+    # Seen in the runner's output. `assigned` misses a job that starts and ends between two scans
+    took_job: bool = False
+    output: threading.Thread | None = None
 
     @property
     def waiting(self) -> bool:
@@ -621,7 +627,7 @@ def run_stop_command(pool: Pool, command: list[str]) -> None:
         log(f"[{pool.name}] WARNING: stopping the runner failed (exit {result.returncode})")
 
 
-def start_process(name: str, command: list[str], jit_config: str) -> subprocess.Popen:
+def start_process(command: list[str], jit_config: str) -> subprocess.Popen:
     # A new session (a new process group on Windows) keeps Ctrl+C in the terminal from reaching the runners,
     # so draining can let jobs finish
     proc = subprocess.Popen(
@@ -643,13 +649,14 @@ def start_process(name: str, command: list[str], jit_config: str) -> subprocess.
         proc.stdin.close()
     except BrokenPipeError:
         pass
-    threading.Thread(target=_stream_output, args=(name, proc.stdout), daemon=True).start()
     return proc
 
 
-def _stream_output(name: str, stream: IO[str]) -> None:
+def _stream_output(runner: Runner, stream: IO[str]) -> None:
     for line in stream:
-        log(f"[{name}] {line.rstrip()}")
+        if JOB_STARTED_RE.match(line):
+            runner.took_job = True
+        log(f"[{runner.name}] {line.rstrip()}")
 
 
 # ---------------------------------------------------------------- dispatcher
@@ -808,12 +815,14 @@ class Dispatcher:
             return
         runner = Runner(name=name, pool=pool, repo=repo, runner_id=resp["runner"]["id"], started_at=time.monotonic())
         try:
-            runner.proc = start_process(name, launcher.command(name, repo), resp["encoded_jit_config"])
+            runner.proc = start_process(launcher.command(name, repo), resp["encoded_jit_config"])
         except OSError as e:
             log(f"[{name}] ERROR: could not start the runner: {e}")
             self._delete_registration(runner)
             self._back_off(pool)
             return
+        runner.output = threading.Thread(target=_stream_output, args=(runner, runner.proc.stdout), daemon=True)
+        runner.output.start()
         self.runners.append(runner)
         log(f"[{name}] Started for {repo} (pool {pool.name})")
 
@@ -825,7 +834,11 @@ class Dispatcher:
             log(f"[{runner.name}] Exited (code {runner.proc.returncode})")
             runner.proc = None
             if not runner.assigned and now - runner.started_at < LAUNCH_FAILURE_WINDOW:
-                self._back_off(runner.pool)
+                # The process can end before the thread has read its last lines
+                if runner.output is not None:
+                    runner.output.join(timeout=OUTPUT_DRAIN_TIMEOUT)
+                if not runner.took_job:
+                    self._back_off(runner.pool)
             self._settle(runner)
 
     def settle_detached(self) -> None:
