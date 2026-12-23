@@ -827,13 +827,14 @@ class Dispatcher:
         log(f"[{name}] Started for {repo} (pool {pool.name})")
 
     def reap_exited(self) -> None:
-        now = time.monotonic()
         for runner in list(self.runners):
             if runner.proc is None or runner.proc.poll() is None:
                 continue
             log(f"[{runner.name}] Exited (code {runner.proc.returncode})")
             runner.proc = None
-            if not runner.assigned and now - runner.started_at < LAUNCH_FAILURE_WINDOW:
+            # Read per runner: waiting for another runner's output below can take seconds
+            age = time.monotonic() - runner.started_at
+            if not runner.assigned and age < LAUNCH_FAILURE_WINDOW:
                 # The process can end before the thread has read its last lines
                 if runner.output is not None:
                     runner.output.join(timeout=OUTPUT_DRAIN_TIMEOUT)
